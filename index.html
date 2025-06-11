@@ -1,0 +1,423 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Sign Language to Text Converter</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css" rel="stylesheet">
+</head>
+<body class="bg-gradient-to-br from-blue-900 via-purple-900 to-indigo-900 min-h-screen">
+    <div class="min-h-screen p-6">
+        <div class="max-w-7xl mx-auto">
+            <!-- Header -->
+            <div class="text-center mb-8">
+                <h1 class="text-4xl md:text-6xl font-bold text-white mb-4 bg-gradient-to-r from-cyan-400 to-purple-400 bg-clip-text text-transparent">
+                    <i class="fas fa-hands mr-4"></i>
+                    Sign Language Converter
+                </h1>
+                <p class="text-xl text-gray-300">Real-time ASL to Text Translation</p>
+            </div>
+
+            <!-- Main Content Grid -->
+            <div class="grid lg:grid-cols-2 gap-8">
+                <!-- Camera Section -->
+                <div class="bg-black/30 backdrop-blur-lg rounded-2xl p-6 border border-white/10">
+                    <h2 class="text-2xl font-bold text-white mb-4 flex items-center">
+                        <i class="fas fa-video mr-3 text-cyan-400"></i>
+                        Camera Feed
+                    </h2>
+                    
+                    <div class="relative bg-black rounded-xl overflow-hidden aspect-video">
+                        <video id="videoElement" class="w-full h-full object-cover" autoplay muted></video>
+                        <canvas id="overlayCanvas" class="absolute top-0 left-0 w-full h-full pointer-events-none"></canvas>
+                        
+                        <!-- Status Overlay -->
+                        <div id="statusOverlay" class="absolute top-4 left-4 bg-black/70 text-white px-3 py-2 rounded-lg">
+                            <span id="statusText">Initializing...</span>
+                            <div id="loadingSpinner" class="inline-block ml-2">
+                                <i class="fas fa-spinner fa-spin"></i>
+                            </div>
+                        </div>
+
+                        <!-- Confidence Score -->
+                        <div id="confidenceScore" class="absolute top-4 right-4 bg-green-600/80 text-white px-3 py-2 rounded-lg hidden">
+                            Confidence: <span id="confidenceValue">0%</span>
+                        </div>
+                    </div>
+
+                    <!-- Camera Controls -->
+                    <div class="flex justify-center mt-4 space-x-4">
+                        <button id="startBtn" class="bg-green-600 hover:bg-green-700 text-white px-6 py-3 rounded-lg font-semibold transition-all transform hover:scale-105">
+                            <i class="fas fa-play mr-2"></i>Start Detection
+                        </button>
+                        <button id="stopBtn" class="bg-red-600 hover:bg-red-700 text-white px-6 py-3 rounded-lg font-semibold transition-all transform hover:scale-105 hidden">
+                            <i class="fas fa-stop mr-2"></i>Stop Detection
+                        </button>
+                        <button id="clearBtn" class="bg-gray-600 hover:bg-gray-700 text-white px-6 py-3 rounded-lg font-semibold transition-all transform hover:scale-105">
+                            <i class="fas fa-trash mr-2"></i>Clear
+                        </button>
+                    </div>
+                </div>
+
+                <!-- Text Output Section -->
+                <div class="bg-white/10 backdrop-blur-lg rounded-2xl p-6 border border-white/10">
+                    <h2 class="text-2xl font-bold text-white mb-4 flex items-center">
+                        <i class="fas fa-comment-dots mr-3 text-purple-400"></i>
+                        Converted Text
+                    </h2>
+
+                    <!-- Current Detection -->
+                    <div class="bg-black/30 rounded-xl p-4 mb-4">
+                        <h3 class="text-lg font-semibold text-cyan-400 mb-2">Current Detection:</h3>
+                        <div id="currentText" class="text-2xl font-bold text-white min-h-[3rem] flex items-center">
+                            Ready to detect...
+                        </div>
+                    </div>
+
+                    <!-- Full Sentence -->
+                    <div class="bg-black/30 rounded-xl p-4 mb-4">
+                        <h3 class="text-lg font-semibold text-purple-400 mb-2">Full Sentence:</h3>
+                        <div id="fullSentence" class="text-lg text-white min-h-[4rem] border-b border-gray-600 pb-2">
+                            <!-- Dynamic content will appear here -->
+                        </div>
+                        <div class="flex justify-between mt-2">
+                            <button id="speakBtn" class="bg-blue-600 hover:bg-blue-700 text-white px-4 py-2 rounded-lg font-semibold transition-all">
+                                <i class="fas fa-volume-up mr-2"></i>Speak
+                            </button>
+                            <button id="addSpaceBtn" class="bg-indigo-600 hover:bg-indigo-700 text-white px-4 py-2 rounded-lg font-semibold transition-all">
+                                <i class="fas fa-space-shuttle mr-2"></i>Add Space
+                            </button>
+                        </div>
+                    </div>
+
+                    <!-- Chat History -->
+                    <div class="bg-black/30 rounded-xl p-4">
+                        <div class="flex justify-between items-center mb-3">
+                            <h3 class="text-lg font-semibold text-green-400">Chat History:</h3>
+                            <button id="saveHistoryBtn" class="bg-green-600 hover:bg-green-700 text-white px-3 py-1 rounded text-sm transition-all">
+                                <i class="fas fa-save mr-1"></i>Save
+                            </button>
+                        </div>
+                        <div id="chatHistory" class="max-h-48 overflow-y-auto text-gray-300 space-y-2">
+                            <!-- Chat history will appear here -->
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Settings Panel -->
+            <div class="mt-8 bg-white/5 backdrop-blur-lg rounded-2xl p-6 border border-white/10">
+                <h2 class="text-2xl font-bold text-white mb-4 flex items-center">
+                    <i class="fas fa-cog mr-3 text-yellow-400"></i>
+                    Settings & Statistics
+                </h2>
+                
+                <div class="grid md:grid-cols-3 gap-6">
+                    <!-- Detection Settings -->
+                    <div>
+                        <h3 class="text-lg font-semibold text-yellow-400 mb-3">Detection Settings</h3>
+                        <div class="space-y-3">
+                            <div>
+                                <label class="block text-sm text-gray-300 mb-1">Detection Threshold:</label>
+                                <input type="range" id="thresholdSlider" min="0.5" max="0.95" step="0.05" value="0.8" class="w-full">
+                                <span id="thresholdValue" class="text-xs text-gray-400">0.8</span>
+                            </div>
+                            <div>
+                                <label class="block text-sm text-gray-300 mb-1">Update Frequency (ms):</label>
+                                <input type="range" id="frequencySlider" min="100" max="1000" step="100" value="500" class="w-full">
+                                <span id="frequencyValue" class="text-xs text-gray-400">500ms</span>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- Statistics -->
+                    <div>
+                        <h3 class="text-lg font-semibold text-green-400 mb-3">Statistics</h3>
+                        <div class="space-y-2 text-sm text-gray-300">
+                            <div>Signs Detected: <span id="signsDetected" class="text-green-400 font-semibold">0</span></div>
+                            <div>Words Formed: <span id="wordsFormed" class="text-blue-400 font-semibold">0</span></div>
+                            <div>Session Time: <span id="sessionTime" class="text-purple-400 font-semibold">00:00</span></div>
+                            <div>Avg Confidence: <span id="avgConfidence" class="text-yellow-400 font-semibold">0%</span></div>
+                        </div>
+                    </div>
+
+                    <!-- Quick Actions -->
+                    <div>
+                        <h3 class="text-lg font-semibold text-red-400 mb-3">Quick Actions</h3>
+                        <div class="space-y-2">
+                            <button id="fullscreenBtn" class="w-full bg-indigo-600 hover:bg-indigo-700 text-white py-2 rounded-lg font-semibold transition-all">
+                                <i class="fas fa-expand mr-2"></i>Fullscreen
+                            </button>
+                            <button id="downloadBtn" class="w-full bg-purple-600 hover:bg-purple-700 text-white py-2 rounded-lg font-semibold transition-all">
+                                <i class="fas fa-download mr-2"></i>Download Log
+                            </button>
+                            <button id="helpBtn" class="w-full bg-gray-600 hover:bg-gray-700 text-white py-2 rounded-lg font-semibold transition-all">
+                                <i class="fas fa-question mr-2"></i>Help
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Help Modal -->
+    <div id="helpModal" class="fixed inset-0 bg-black/50 backdrop-blur-sm hidden items-center justify-center z-50">
+        <div class="bg-white/10 backdrop-blur-lg rounded-2xl p-8 max-w-md mx-4 border border-white/20">
+            <h3 class="text-2xl font-bold text-white mb-4">How to Use</h3>
+            <div class="text-gray-300 space-y-3">
+                <p>1. Click "Start Detection" to begin camera capture</p>
+                <p>2. Position your hand clearly in the camera view</p>
+                <p>3. Make ASL signs - they'll be converted to text</p>
+                <p>4. Use "Add Space" between words</p>
+                <p>5. Click "Speak" to hear the text</p>
+                <p>6. Your conversation is saved in chat history</p>
+            </div>
+            <button id="closeHelpBtn" class="mt-6 bg-blue-600 hover:bg-blue-700 text-white px-6 py-2 rounded-lg font-semibold transition-all">
+                Got it!
+            </button>
+        </div>
+    </div>
+
+    <script>
+        // Global variables
+        let videoElement, overlayCanvas, ctx;
+        let isDetecting = false;
+        let detectionInterval;
+        let sessionStartTime;
+        let statistics = {
+            signsDetected: 0,
+            wordsFormed: 0,
+            confidenceSum: 0,
+            avgConfidence: 0
+        };
+
+        // Initialize the application
+        document.addEventListener('DOMContentLoaded', function() {
+            initializeElements();
+            setupEventListeners();
+            updateStatistics();
+        });
+
+        function initializeElements() {
+            videoElement = document.getElementById('videoElement');
+            overlayCanvas = document.getElementById('overlayCanvas');
+            ctx = overlayCanvas.getContext('2d');
+        }
+
+        function setupEventListeners() {
+            // Camera controls
+            document.getElementById('startBtn').addEventListener('click', startDetection);
+            document.getElementById('stopBtn').addEventListener('click', stopDetection);
+            document.getElementById('clearBtn').addEventListener('click', clearAll);
+            
+            // Text controls
+            document.getElementById('speakBtn').addEventListener('click', speakText);
+            document.getElementById('addSpaceBtn').addEventListener('click', addSpace);
+            document.getElementById('saveHistoryBtn').addEventListener('click', saveHistory);
+            
+            // Settings
+            document.getElementById('thresholdSlider').addEventListener('input', updateThreshold);
+            document.getElementById('frequencySlider').addEventListener('input', updateFrequency);
+            
+            // Quick actions
+            document.getElementById('fullscreenBtn').addEventListener('click', toggleFullscreen);
+            document.getElementById('downloadBtn').addEventListener('click', downloadLog);
+            document.getElementById('helpBtn').addEventListener('click', showHelp);
+            document.getElementById('closeHelpBtn').addEventListener('click', hideHelp);
+        }
+
+        async function startDetection() {
+            try {
+                const stream = await navigator.mediaDevices.getUserMedia({ 
+                    video: { width: 640, height: 480 } 
+                });
+                videoElement.srcObject = stream;
+                
+                videoElement.onloadedmetadata = () => {
+                    overlayCanvas.width = videoElement.videoWidth;
+                    overlayCanvas.height = videoElement.videoHeight;
+                };
+
+                isDetecting = true;
+                sessionStartTime = Date.now();
+                
+                document.getElementById('startBtn').classList.add('hidden');
+                document.getElementById('stopBtn').classList.remove('hidden');
+                document.getElementById('statusText').textContent = 'Detecting...';
+                document.getElementById('loadingSpinner').innerHTML = '<i class="fas fa-eye text-green-400"></i>';
+                
+                // Start detection loop
+                const frequency = parseInt(document.getElementById('frequencySlider').value);
+                detectionInterval = setInterval(processFrame, frequency);
+                
+                // Start session timer
+                startSessionTimer();
+                
+            } catch (error) {
+                console.error('Error accessing camera:', error);
+                document.getElementById('statusText').textContent = 'Camera access denied';
+            }
+        }
+
+        function stopDetection() {
+            isDetecting = false;
+            
+            if (videoElement.srcObject) {
+                videoElement.srcObject.getTracks().forEach(track => track.stop());
+            }
+            
+            clearInterval(detectionInterval);
+            
+            document.getElementById('startBtn').classList.remove('hidden');
+            document.getElementById('stopBtn').classList.add('hidden');
+            document.getElementById('statusText').textContent = 'Stopped';
+            document.getElementById('loadingSpinner').innerHTML = '<i class="fas fa-stop text-red-400"></i>';
+            
+            clearInterval(window.sessionTimer);
+        }
+
+        function processFrame() {
+            if (!isDetecting) return;
+            
+            // Simulate sign language detection (replace with actual ML model)
+            const mockSigns = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N', 'O', 'P', 'Q', 'R', 'S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z'];
+            const detectedSign = mockSigns[Math.floor(Math.random() * mockSigns.length)];
+            const confidence = Math.random() * 0.4 + 0.6; // 60-100%
+            
+            // Update current detection
+            if (Math.random() > 0.7) { // Only show detection 30% of the time
+                document.getElementById('currentText').textContent = detectedSign;
+                document.getElementById('confidenceScore').classList.remove('hidden');
+                document.getElementById('confidenceValue').textContent = Math.round(confidence * 100) + '%';
+                
+                // Update statistics
+                statistics.signsDetected++;
+                statistics.confidenceSum += confidence;
+                statistics.avgConfidence = Math.round((statistics.confidenceSum / statistics.signsDetected) * 100);
+                
+                updateStatistics();
+                
+                // Add to sentence if confidence is high enough
+                const threshold = parseFloat(document.getElementById('thresholdSlider').value);
+                if (confidence >= threshold) {
+                    addToSentence(detectedSign);
+                }
+            } else {
+                document.getElementById('currentText').textContent = 'Ready to detect...';
+                document.getElementById('confidenceScore').classList.add('hidden');
+            }
+        }
+
+        function addToSentence(letter) {
+            const fullSentenceEl = document.getElementById('fullSentence');
+            fullSentenceEl.textContent += letter;
+        }
+
+        function addSpace() {
+            const fullSentenceEl = document.getElementById('fullSentence');
+            fullSentenceEl.textContent += ' ';
+            statistics.wordsFormed++;
+            updateStatistics();
+        }
+
+        function speakText() {
+            const text = document.getElementById('fullSentence').textContent;
+            if (text.trim()) {
+                const utterance = new SpeechSynthesisUtterance(text);
+                utterance.rate = 0.8;
+                utterance.pitch = 1;
+                speechSynthesis.speak(utterance);
+            }
+        }
+
+        function clearAll() {
+            document.getElementById('currentText').textContent = 'Ready to detect...';
+            document.getElementById('fullSentence').textContent = '';
+            document.getElementById('confidenceScore').classList.add('hidden');
+        }
+
+        function saveHistory() {
+            const text = document.getElementById('fullSentence').textContent;
+            if (text.trim()) {
+                const chatHistory = document.getElementById('chatHistory');
+                const timestamp = new Date().toLocaleTimeString();
+                const historyItem = document.createElement('div');
+                historyItem.className = 'p-2 bg-black/20 rounded text-sm';
+                historyItem.innerHTML = `<span class="text-gray-400">[${timestamp}]</span> ${text}`;
+                chatHistory.appendChild(historyItem);
+                chatHistory.scrollTop = chatHistory.scrollHeight;
+                
+                // Clear current sentence
+                document.getElementById('fullSentence').textContent = '';
+            }
+        }
+
+        function updateThreshold() {
+            const value = document.getElementById('thresholdSlider').value;
+            document.getElementById('thresholdValue').textContent = value;
+        }
+
+        function updateFrequency() {
+            const value = document.getElementById('frequencySlider').value;
+            document.getElementById('frequencyValue').textContent = value + 'ms';
+            
+            // Restart detection with new frequency if currently detecting
+            if (isDetecting) {
+                clearInterval(detectionInterval);
+                detectionInterval = setInterval(processFrame, parseInt(value));
+            }
+        }
+
+        function updateStatistics() {
+            document.getElementById('signsDetected').textContent = statistics.signsDetected;
+            document.getElementById('wordsFormed').textContent = statistics.wordsFormed;
+            document.getElementById('avgConfidence').textContent = statistics.avgConfidence + '%';
+        }
+
+        function startSessionTimer() {
+            window.sessionTimer = setInterval(() => {
+                const elapsed = Date.now() - sessionStartTime;
+                const minutes = Math.floor(elapsed / 60000);
+                const seconds = Math.floor((elapsed % 60000) / 1000);
+                document.getElementById('sessionTime').textContent = 
+                    `${minutes.toString().padStart(2, '0')}:${seconds.toString().padStart(2, '0')}`;
+            }, 1000);
+        }
+
+        function toggleFullscreen() {
+            if (!document.fullscreenElement) {
+                document.documentElement.requestFullscreen();
+            } else {
+                document.exitFullscreen();
+            }
+        }
+
+        function downloadLog() {
+            const chatHistory = document.getElementById('chatHistory');
+            const historyText = Array.from(chatHistory.children)
+                .map(item => item.textContent)
+                .join('\n');
+            
+            const blob = new Blob([historyText], { type: 'text/plain' });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = `sign-language-log-${new Date().toISOString().slice(0, 10)}.txt`;
+            a.click();
+            URL.revokeObjectURL(url);
+        }
+
+        function showHelp() {
+            document.getElementById('helpModal').classList.remove('hidden');
+            document.getElementById('helpModal').classList.add('flex');
+        }
+
+        function hideHelp() {
+            document.getElementById('helpModal').classList.add('hidden');
+            document.getElementById('helpModal').classList.remove('flex');
+        }
+    </script>
+</body>
+</html>
