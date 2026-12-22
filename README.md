@@ -29,13 +29,13 @@ python -m venv .venv && .venv\Scripts\activate          # macOS/Linux: source .v
 pip install -r requirements.txt -r requirements-dev.txt
 python fetch_dataset.py                                  # 75 MB, 10,873 labelled photos -> ./asl_dataset
 python train_model.py asl_dataset                        # about 10 minutes on a laptop CPU, mostly landmark extraction
-python app.py                                            # http://127.0.0.1:5000
+python app.py                                            # http://127.0.0.1:5000  (or: uvicorn app:app)
 ```
 
 Or train on your own photos: one folder per letter (`A/`, `B/`, ... `Z/`). `mediapipe` is pinned below 0.10.20
 because the code uses its legacy `mp.solutions` API.
 
-Environment: `HOST` (default `127.0.0.1`), `PORT` (5000), `FLASK_DEBUG=1` (off by default), `ASL_MODEL`, `ASL_DB`.
+Environment: `HOST` (default `127.0.0.1`), `PORT` (5000), `ASL_MODEL`, `ASL_DB`. Interactive API docs are at `/docs`.
 
 ## Measured results
 
@@ -74,7 +74,7 @@ replaced, and the chat database is no longer tracked in git.
 | Endpoint | Method | Purpose |
 |---|---|---|
 | `/` | GET | Web UI |
-| `/api/detect` | POST | `{"image": "data:image/jpeg;base64,..."}` -> hand found?, letter, confidence, top 3, `model_loaded` |
+| `/api/detect` | POST | `{"image": "data:image/jpeg;base64,..."}` -> hand found?, letter, confidence, top 3, `model_loaded` (400 undecodable image, 422 wrong request shape) |
 | `/api/save_chat`, `/api/get_chat_history` | POST, GET | Store and read saved messages |
 | `/api/model_info` | GET | Whether a model is loaded and its held-out results |
 | `/api/health` | GET | Health check |
@@ -85,4 +85,4 @@ replaced, and the chat database is no longer tracked in git.
 pytest -q        # features, model loading and checksum guard, API behaviour, input validation, CORS
 ```
 
-CORS allows only localhost origins. Images over 2 MB are refused.
+FastAPI + pydantic request models. CORS allows only localhost origins. Images over 2 MB are refused.
