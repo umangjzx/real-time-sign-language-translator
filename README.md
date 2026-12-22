@@ -1,43 +1,88 @@
 # Real-Time Sign Language Translator
 
-Flask web app that reads a webcam frame, finds a hand with MediaPipe, and classifies the hand pose into a letter (A-Z) with a small PyTorch network. Recognised letters can be composed into a message, and chat history is stored in SQLite.
+A webcam page that recognises the **static letters of the ASL alphabet** (hand pose to A-Z). MediaPipe finds the hand
+in a frame, the 21 landmarks are normalised for position and size, and a small PyTorch network picks the letter.
+Letters you hold are typed into a message you can edit, save and read aloud.
 
-## Important: no trained weights are included
+**Scope, plainly:** single hand, one letter at a time. No words, no sentences, no motion. J and Z are signed with
+movement in real ASL, so a still frame of them is only an approximation.
 
-The repository ships **no trained model**. Without weights the app falls back to a randomly initialised network, so predictions are not meaningful until you train one. `train_model.py` uses a real image dataset only if an `asl_dataset/` folder exists; otherwise it trains on **synthetic data**, which will not recognise real signs. For real use, supply a labelled ASL dataset and retrain.
+## How it works
 
-## Run
-
-```bash
-python -m venv .venv && .venv\Scripts\activate      # Windows; use source .venv/bin/activate elsewhere
-pip install -r requirements.txt
-python app.py                                        # http://127.0.0.1:5000
+```
+browser webcam -> 320px JPEG every 100-1000 ms -> POST /api/detect
+   -> MediaPipe Hands (1 hand, 21 landmarks) -> normalise (wrist at origin, divide by hand size)
+   -> MLP 63 -> 128 -> 64 -> 26 -> letter + confidence + top 3
 ```
 
-`mediapipe` is pinned to `<0.10.20` because `app.py` uses the legacy `mp.solutions` API.
+A letter is typed only after the same prediction repeats three frames in a row above the confidence slider, and not
+again until the hand leaves or the letter changes.
 
-Environment variables: `HOST` (default `127.0.0.1`), `PORT` (default `5000`), `FLASK_DEBUG=1` to enable debug mode (off by default).
+**No guessing without a model.** The server loads `asl_model.pth` only if its checksum matches `asl_model.json`.
+Otherwise it still finds the hand but reports `model_loaded: false` and the page says "No trained model loaded".
+It never returns letters from an untrained network.
+
+## Run it
+
+```bash
+python -m venv .venv && .venv\Scripts\activate          # macOS/Linux: source .venv/bin/activate
+pip install -r requirements.txt -r requirements-dev.txt
+python fetch_dataset.py                                  # 75 MB, 10,873 labelled photos -> ./asl_dataset
+python train_model.py asl_dataset                        # about 10 minutes on a laptop CPU, mostly landmark extraction
+python app.py                                            # http://127.0.0.1:5000
+```
+
+Or train on your own photos: one folder per letter (`A/`, `B/`, ... `Z/`). `mediapipe` is pinned below 0.10.20
+because the code uses its legacy `mp.solutions` API.
+
+Environment: `HOST` (default `127.0.0.1`), `PORT` (5000), `FLASK_DEBUG=1` (off by default), `ASL_MODEL`, `ASL_DB`.
+
+## Measured results
+
+Trained on `Marxulia/asl_sign_languages_alphabets_v03` (web photos, A-Z, about 400 per letter). MediaPipe found a hand
+in **77.3%** of the images (8,409 of 10,873); the rest are skipped in training and would show "Show your hand" live.
+Held-out test: 1,275 images the model never trained on (70/15/15 split per letter).
+
+| Model | Accuracy |
+|---|---|
+| Guessing | 3.8% |
+| Logistic regression on the same features | 66.5% |
+| k-nearest-neighbours (k=5) | 79.7% |
+| **MLP (shipped)** | **95.4%** |
+
+When the model is at least 70% sure it answers 93% of the time and is right 97.8% of those; at 90% it answers 81% and
+is right 99.4%. Weakest letters: Z 81%, Q 84%, X 88%, N 90%, U 90%. Most common mix-ups: N/M, U/R, Q/G, D/O.
+
+**Read these numbers as an upper bound.** The split is random within one photo collection, so the same person, hand
+and background can appear in both train and test, and I could not check for that. Real webcams, other skin tones,
+lighting and camera angles are not covered, and I have not tested the page with a live camera. The API was checked on
+sample images (106 of 110 detected hands classified correctly, including at the page's 320px size), but those images
+may have been in training, so that is a plumbing check, not an accuracy figure.
+
+**Licence note:** the dataset card declares no licence, so this repository ships neither the images nor weights trained
+on them. Run the three commands above to produce your own model.
+
+## What changed from the first version
+
+The page never called the server: it picked a random letter and a random "60-100%" confidence on a timer. The server
+returned predictions from random weights when no model file existed, fed an LSTM a sequence of length one, used raw
+image coordinates as features, and the training endpoint was a placeholder that reported success. All of that is
+replaced, and the chat database is no longer tracked in git.
 
 ## API
 
 | Endpoint | Method | Purpose |
 |---|---|---|
-| `/` | GET | Web UI (`index.html`) |
-| `/api/detect` | POST | Detect a hand in an image and return the predicted letter (reports "No hand detected" when none is found) |
-| `/api/save_chat`, `/api/get_chat_history` | POST, GET | Store and read chat messages |
-| `/api/train_model` | POST | Trigger training |
-| `/api/model_info` | GET | Model architecture and class count |
+| `/` | GET | Web UI |
+| `/api/detect` | POST | `{"image": "data:image/jpeg;base64,..."}` -> hand found?, letter, confidence, top 3, `model_loaded` |
+| `/api/save_chat`, `/api/get_chat_history` | POST, GET | Store and read saved messages |
+| `/api/model_info` | GET | Whether a model is loaded and its held-out results |
 | `/api/health` | GET | Health check |
 
-## Train
+## Tests
 
 ```bash
-python train_model.py
+pytest -q        # features, model loading and checksum guard, API behaviour, input validation, CORS
 ```
 
-Place a labelled dataset in `asl_dataset/` (one folder per letter) to train on real images; without it the script generates synthetic data.
-
-## Notes
-
-- `sign_language.db` (SQLite chat history) is tracked in the repo; avoid committing real conversations.
-- Letter-level recognition only: no words, no motion signs, and accuracy has not been measured.
+CORS allows only localhost origins. Images over 2 MB are refused.

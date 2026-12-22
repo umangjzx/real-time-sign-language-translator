@@ -278,35 +278,65 @@
             clearInterval(window.sessionTimer);
         }
 
-        function processFrame() {
-            if (!isDetecting) return;
-            
-            // Simulate sign language detection (replace with actual ML model)
-            const mockSigns = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N', 'O', 'P', 'Q', 'R', 'S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z'];
-            const detectedSign = mockSigns[Math.floor(Math.random() * mockSigns.length)];
-            const confidence = Math.random() * 0.4 + 0.6; // 60-100%
-            
-            // Update current detection
-            if (Math.random() > 0.7) { // Only show detection 30% of the time
-                document.getElementById('currentText').textContent = detectedSign;
-                document.getElementById('confidenceScore').classList.remove('hidden');
-                document.getElementById('confidenceValue').textContent = Math.round(confidence * 100) + '%';
-                
-                // Update statistics
-                statistics.signsDetected++;
-                statistics.confidenceSum += confidence;
-                statistics.avgConfidence = Math.round((statistics.confidenceSum / statistics.signsDetected) * 100);
-                
-                updateStatistics();
-                
-                // Add to sentence if confidence is high enough
-                const threshold = parseFloat(document.getElementById('thresholdSlider').value);
-                if (confidence >= threshold) {
-                    addToSentence(detectedSign);
-                }
-            } else {
-                document.getElementById('currentText').textContent = 'Ready to detect...';
+        // A letter is added only after the same prediction repeats STREAK_NEEDED frames in a row, and not again
+        // until the hand leaves or the letter changes. Otherwise one held sign would type itself every frame.
+        const STREAK_NEEDED = 3;
+        let inFlight = false, streakLetter = null, streakCount = 0, lastAdded = null;
+        const captureCanvas = document.createElement('canvas');
+
+        async function processFrame() {
+            if (!isDetecting || inFlight || !videoElement.videoWidth) return;
+            inFlight = true;
+            try {
+                // Downscale before sending: the hand pose does not need 640x480 and it keeps requests small.
+                captureCanvas.width = 320;
+                captureCanvas.height = Math.round(320 * videoElement.videoHeight / videoElement.videoWidth);
+                captureCanvas.getContext('2d').drawImage(videoElement, 0, 0, captureCanvas.width, captureCanvas.height);
+                const res = await fetch('/api/detect', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ image: captureCanvas.toDataURL('image/jpeg', 0.7) })
+                });
+                const r = await res.json();
+                if (!res.ok) throw new Error(r.error || 'request failed');
+                showDetection(r);
+            } catch (err) {
+                document.getElementById('currentText').textContent = 'Server not reachable';
                 document.getElementById('confidenceScore').classList.add('hidden');
+            } finally {
+                inFlight = false;
+            }
+        }
+
+        function showDetection(r) {
+            const current = document.getElementById('currentText');
+            const badge = document.getElementById('confidenceScore');
+            if (!r.landmarks_detected) {
+                current.textContent = 'Show your hand to the camera';
+                badge.classList.add('hidden');
+                streakLetter = null; streakCount = 0; lastAdded = null;
+                return;
+            }
+            if (!r.model_loaded) {
+                current.textContent = 'No trained model loaded (see README)';
+                badge.classList.add('hidden');
+                return;
+            }
+            current.textContent = r.prediction;
+            document.getElementById('confidenceValue').textContent = Math.round(r.confidence * 100) + '%';
+            badge.classList.remove('hidden');
+            statistics.signsDetected++;
+            statistics.confidenceSum += r.confidence;
+            statistics.avgConfidence = Math.round((statistics.confidenceSum / statistics.signsDetected) * 100);
+            updateStatistics();
+
+            const threshold = parseFloat(document.getElementById('thresholdSlider').value);
+            if (r.confidence < threshold) { streakLetter = null; streakCount = 0; return; }
+            streakCount = (r.prediction === streakLetter) ? streakCount + 1 : 1;
+            streakLetter = r.prediction;
+            if (streakCount >= STREAK_NEEDED && lastAdded !== r.prediction) {
+                addToSentence(r.prediction);
+                lastAdded = r.prediction;
             }
         }
 
@@ -345,7 +375,15 @@
                 const timestamp = new Date().toLocaleTimeString();
                 const historyItem = document.createElement('div');
                 historyItem.className = 'p-2 bg-black/20 rounded text-sm';
-                historyItem.innerHTML = `<span class="text-gray-400">[${timestamp}]</span> ${text}`;
+                const stamp = document.createElement('span');
+                stamp.className = 'text-gray-400';
+                stamp.textContent = `[${timestamp}] `;
+                historyItem.append(stamp, document.createTextNode(text));
+                fetch('/api/save_chat', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ text, confidence: statistics.avgConfidence / 100 })
+                }).catch(() => {});
                 chatHistory.appendChild(historyItem);
                 chatHistory.scrollTop = chatHistory.scrollHeight;
                 

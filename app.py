@@ -1,330 +1,148 @@
-from flask import Flask, request, jsonify, send_from_directory
-from flask_cors import CORS
-import cv2
-import numpy as np
-import torch
-import torch.nn as nn
-import mediapipe as mp
+"""Sign-language letter recogniser: webcam frame in, letter out (hand pose -> A-Z), nothing else.
+
+The server only reports a letter when a trained, checksum-verified model is loaded. Without one it still finds the
+hand but says so instead of guessing.
+"""
 import base64
 import io
-from PIL import Image
-import json
 import os
-from datetime import datetime
 import sqlite3
+from datetime import datetime
 from threading import Lock
 
-app = Flask(__name__)
-CORS(app)
+import cv2
+import mediapipe as mp
+import numpy as np
+import torch
+from flask import Flask, jsonify, request, send_from_directory
+from flask_cors import CORS
+from PIL import Image
 
-# Global variables
-mp_hands = mp.solutions.hands
-mp_drawing = mp.solutions.drawing_utils
-hands = mp_hands.Hands(
-    static_image_mode=False,
-    max_num_hands=2,
-    min_detection_confidence=0.7,
-    min_tracking_confidence=0.5
-)
+from asl_core import ALPHABET, HERE, load_verified_model, normalize_landmarks
 
-# Database setup
+MAX_IMAGE_BYTES = 2_000_000
+DATABASE = os.environ.get("ASL_DB", os.path.join(HERE, "sign_language.db"))
 DB_LOCK = Lock()
-DATABASE = 'sign_language.db'
+
+app = Flask(__name__)
+# Only pages served from this machine may call the API (the UI is served by this app itself).
+CORS(app, origins=[r"http://localhost(:\d+)?", r"http://127\.0\.0\.1(:\d+)?"])
+
+mp_hands = mp.solutions.hands
+# Each request is one independent frame, so detect from scratch every time (the same settings the model was trained with).
+# Tracking mode carries landmarks over from the previous frame and breaks when frames arrive irregularly.
+hands = mp_hands.Hands(static_image_mode=True, max_num_hands=1, min_detection_confidence=0.5)
+HANDS_LOCK = Lock()  # one MediaPipe graph, requests arrive on several threads
+
+MODEL, MODEL_INFO = load_verified_model()
+print("[MODEL] loaded" if MODEL is not None else f"[MODEL] none: {MODEL_INFO}")
+
 
 def init_database():
-    """Initialize SQLite database for storing chat history"""
-    with DB_LOCK:
-        conn = sqlite3.connect(DATABASE)
-        cursor = conn.cursor()
-        cursor.execute('''
-            CREATE TABLE IF NOT EXISTS chat_history (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                session_id TEXT,
-                text TEXT,
-                confidence REAL,
-                timestamp DATETIME DEFAULT CURRENT_TIMESTAMP
-            )
-        ''')
-        conn.commit()
-        conn.close()
+    with DB_LOCK, sqlite3.connect(DATABASE) as conn:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS chat_history ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, text TEXT, confidence REAL, "
+            "timestamp DATETIME DEFAULT CURRENT_TIMESTAMP)"
+        )
 
-# PyTorch Model for ASL Recognition
-class ASLModel(nn.Module):
-    def __init__(self, input_size=63, hidden_size=128, num_classes=26, num_layers=2):
-        super(ASLModel, self).__init__()
-        self.hidden_size = hidden_size
-        self.num_layers = num_layers
-        
-        # LSTM layers
-        self.lstm = nn.LSTM(input_size, hidden_size, num_layers, batch_first=True, dropout=0.3)
-        
-        # Fully connected layers
-        self.fc1 = nn.Linear(hidden_size, 64)
-        self.dropout1 = nn.Dropout(0.5)
-        self.fc2 = nn.Linear(64, 32)
-        self.dropout2 = nn.Dropout(0.3)
-        self.fc3 = nn.Linear(32, num_classes)
-        
-        self.relu = nn.ReLU()
-        self.softmax = nn.Softmax(dim=1)
-        
-    def forward(self, x):
-        # Initialize hidden state
-        h0 = torch.zeros(self.num_layers, x.size(0), self.hidden_size).to(x.device)
-        c0 = torch.zeros(self.num_layers, x.size(0), self.hidden_size).to(x.device)
-        
-        # LSTM forward pass
-        out, _ = self.lstm(x, (h0, c0))
-        
-        # Take the last output
-        out = out[:, -1, :]
-        
-        # Fully connected layers
-        out = self.fc1(out)
-        out = self.relu(out)
-        out = self.dropout1(out)
-        
-        out = self.fc2(out)
-        out = self.relu(out)
-        out = self.dropout2(out)
-        
-        out = self.fc3(out)
-        out = self.softmax(out)
-        
-        return out
 
-# Initialize model
-device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-model = ASLModel().to(device)
+def extract_landmarks(bgr):
+    """First hand's 21 landmarks as a (21, 3) array, or None. Isolated so tests can replace it."""
+    with HANDS_LOCK:
+        res = hands.process(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+    if not res.multi_hand_landmarks:
+        return None
+    return np.array([[l.x, l.y, l.z] for l in res.multi_hand_landmarks[0].landmark], dtype=np.float32)
 
-# Load pre-trained weights if available
-try:
-    model.load_state_dict(torch.load('asl_model.pth', map_location=device))
-    print("Loaded pre-trained model")
-except:
-    print("No pre-trained model found, using random weights")
 
-model.eval()
-
-# ASL alphabet mapping
-ALPHABET = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M',
-           'N', 'O', 'P', 'Q', 'R', 'S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z']
-
-def extract_hand_landmarks(image):
-    """Extract hand landmarks from image using MediaPipe"""
-    rgb_image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
-    results = hands.process(rgb_image)
-    
-    if results.multi_hand_landmarks:
-        landmarks = []
-        for hand_landmarks in results.multi_hand_landmarks:
-            for lm in hand_landmarks.landmark:
-                landmarks.extend([lm.x, lm.y, lm.z])
-        
-        # Pad or truncate to 63 features (21 landmarks * 3 coordinates)
-        if len(landmarks) < 63:
-            landmarks.extend([0.0] * (63 - len(landmarks)))
-        elif len(landmarks) > 63:
-            landmarks = landmarks[:63]
-            
-        return np.array(landmarks, dtype=np.float32), results.multi_hand_landmarks
-    
-    return None, None
-
-def predict_sign(landmarks):
-    """Predict ASL sign from landmarks using PyTorch model"""
-    if landmarks is None:
-        return None, 0.0
-    
-    # Prepare input for model
-    landmarks_tensor = torch.FloatTensor(landmarks).unsqueeze(0).unsqueeze(0).to(device)
-    
+def predict_letter(points):
+    x = torch.tensor(normalize_landmarks(points)).unsqueeze(0)
     with torch.no_grad():
-        outputs = model(landmarks_tensor)
-        probabilities = outputs.cpu().numpy()[0]
-        predicted_class = np.argmax(probabilities)
-        confidence = float(probabilities[predicted_class])
-    
-    return ALPHABET[predicted_class], confidence
+        probs = torch.softmax(MODEL(x), dim=1)[0].numpy()
+    order = probs.argsort()[::-1][:3]
+    return ALPHABET[order[0]], float(probs[order[0]]), [{"letter": ALPHABET[i], "p": round(float(probs[i]), 3)} for i in order]
 
-def draw_landmarks(image, hand_landmarks):
-    """Draw hand landmarks on image"""
-    if hand_landmarks:
-        for landmarks in hand_landmarks:
-            mp_drawing.draw_landmarks(image, landmarks, mp_hands.HAND_CONNECTIONS)
-    return image
 
-@app.route('/')
+def decode_image(data_url: str):
+    payload = data_url.split(",", 1)[-1]
+    raw = base64.b64decode(payload, validate=True)
+    if len(raw) > MAX_IMAGE_BYTES:
+        raise ValueError("image too large")
+    rgb = np.array(Image.open(io.BytesIO(raw)).convert("RGB"))
+    return cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+
+
+@app.route("/")
 def index():
-    """Serve the main HTML page"""
-    return send_from_directory('.', 'index.html')
+    return send_from_directory(HERE, "index.html")
 
-@app.route('/api/detect', methods=['POST'])
+
+@app.route("/api/detect", methods=["POST"])
 def detect_sign():
-    """Main API endpoint for sign detection"""
+    data = request.get_json(silent=True) or {}
+    if not isinstance(data.get("image"), str):
+        return jsonify({"error": "send JSON like {\"image\": \"data:image/jpeg;base64,...\"}"}), 400
     try:
-        data = request.get_json()
-        
-        if 'image' not in data:
-            return jsonify({'error': 'No image provided'}), 400
-            
-        # Decode base64 image
-        image_data = base64.b64decode(data['image'].split(',')[1])
-        image = Image.open(io.BytesIO(image_data))
-        image_array = np.array(image)
-        
-        # Convert RGB to BGR for OpenCV
-        if len(image_array.shape) == 3:
-            image_array = cv2.cvtColor(image_array, cv2.COLOR_RGB2BGR)
-        
-        # Extract landmarks
-        landmarks, hand_landmarks = extract_hand_landmarks(image_array)
-        
-        if landmarks is not None:
-            # Predict sign
-            predicted_sign, confidence = predict_sign(landmarks)
-            
-            # Draw landmarks on image
-            annotated_image = draw_landmarks(image_array.copy(), hand_landmarks)
-            
-            # Convert back to base64
-            _, buffer = cv2.imencode('.jpg', annotated_image)
-            annotated_b64 = base64.b64encode(buffer).decode('utf-8')
-            
-            response = {
-                'success': True,
-                'prediction': predicted_sign,
-                'confidence': confidence,
-                'landmarks_detected': True,
-                'annotated_image': f"data:image/jpeg;base64,{annotated_b64}"
-            }
-            
-        else:
-            response = {
-                'success': True,
-                'prediction': None,
-                'confidence': 0.0,
-                'landmarks_detected': False,
-                'message': 'No hand detected'
-            }
-            
-        return jsonify(response)
-        
-    except Exception as e:
-        return jsonify({'error': str(e)}), 500
+        bgr = decode_image(data["image"])
+    except Exception:
+        return jsonify({"error": "could not decode image"}), 400
 
-@app.route('/api/save_chat', methods=['POST'])
+    points = extract_landmarks(bgr)
+    if points is None:
+        return jsonify({"success": True, "landmarks_detected": False, "prediction": None, "confidence": 0.0,
+                        "model_loaded": MODEL is not None, "message": "No hand detected"})
+    if MODEL is None:
+        return jsonify({"success": True, "landmarks_detected": True, "prediction": None, "confidence": 0.0,
+                        "model_loaded": False, "message": f"Hand found, but no trained model is loaded: {MODEL_INFO}"})
+    letter, conf, top3 = predict_letter(points)
+    return jsonify({"success": True, "landmarks_detected": True, "prediction": letter, "confidence": conf,
+                    "top3": top3, "model_loaded": True})
+
+
+@app.route("/api/save_chat", methods=["POST"])
 def save_chat():
-    """Save chat message to database"""
+    data = request.get_json(silent=True) or {}
+    text = str(data.get("text", ""))[:2000]
+    if not text.strip():
+        return jsonify({"error": "text is required"}), 400
     try:
-        data = request.get_json()
-        session_id = data.get('session_id', 'default')
-        text = data.get('text', '')
-        confidence = data.get('confidence', 0.0)
-        
-        with DB_LOCK:
-            conn = sqlite3.connect(DATABASE)
-            cursor = conn.cursor()
-            cursor.execute(
-                'INSERT INTO chat_history (session_id, text, confidence) VALUES (?, ?, ?)',
-                (session_id, text, confidence)
-            )
-            conn.commit()
-            conn.close()
-        
-        return jsonify({'success': True})
-        
-    except Exception as e:
-        return jsonify({'error': str(e)}), 500
+        conf = float(data.get("confidence", 0.0))
+    except (TypeError, ValueError):
+        return jsonify({"error": "confidence must be a number"}), 400
+    with DB_LOCK, sqlite3.connect(DATABASE) as conn:
+        conn.execute("INSERT INTO chat_history (session_id, text, confidence) VALUES (?, ?, ?)",
+                     (str(data.get("session_id", "default"))[:64], text, conf))
+    return jsonify({"success": True})
 
-@app.route('/api/get_chat_history', methods=['GET'])
+
+@app.route("/api/get_chat_history", methods=["GET"])
 def get_chat_history():
-    """Retrieve chat history from database"""
-    try:
-        session_id = request.args.get('session_id', 'default')
-        
-        with DB_LOCK:
-            conn = sqlite3.connect(DATABASE)
-            cursor = conn.cursor()
-            cursor.execute(
-                'SELECT text, confidence, timestamp FROM chat_history WHERE session_id = ? ORDER BY timestamp DESC LIMIT 50',
-                (session_id,)
-            )
-            results = cursor.fetchall()
-            conn.close()
-        
-        history = []
-        for row in results:
-            history.append({
-                'text': row[0],
-                'confidence': row[1],
-                'timestamp': row[2]
-            })
-        
-        return jsonify({'success': True, 'history': history})
-        
-    except Exception as e:
-        return jsonify({'error': str(e)}), 500
+    with DB_LOCK, sqlite3.connect(DATABASE) as conn:
+        rows = conn.execute(
+            "SELECT text, confidence, timestamp FROM chat_history WHERE session_id = ? "
+            "ORDER BY id DESC LIMIT 50", (request.args.get("session_id", "default"),)).fetchall()
+    return jsonify({"success": True, "history": [{"text": t, "confidence": c, "timestamp": ts} for t, c, ts in rows]})
 
-@app.route('/api/train_model', methods=['POST'])
-def train_model():
-    """Endpoint for training the model with new data"""
-    try:
-        # This would be implemented for continuous learning
-        # For now, return a placeholder response
-        return jsonify({
-            'success': True,
-            'message': 'Training endpoint ready for implementation'
-        })
-        
-    except Exception as e:
-        return jsonify({'error': str(e)}), 500
 
-@app.route('/api/model_info', methods=['GET'])
+@app.route("/api/model_info", methods=["GET"])
 def model_info():
-    """Get information about the current model"""
-    try:
-        total_params = sum(p.numel() for p in model.parameters())
-        trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
-        
-        info = {
-            'device': str(device),
-            'total_parameters': total_params,
-            'trainable_parameters': trainable_params,
-            'model_architecture': 'LSTM + FC',
-            'input_features': 63,
-            'output_classes': len(ALPHABET),
-            'alphabet': ALPHABET
-        }
-        
-        return jsonify({'success': True, 'model_info': info})
-        
-    except Exception as e:
-        return jsonify({'error': str(e)}), 500
+    if MODEL is None:
+        return jsonify({"success": True, "model_loaded": False, "reason": MODEL_INFO})
+    return jsonify({"success": True, "model_loaded": True, "classes": len(ALPHABET),
+                    "parameters": sum(p.numel() for p in MODEL.parameters()),
+                    "held_out": MODEL_INFO.get("held_out"), "note": MODEL_INFO.get("note")})
 
-@app.route('/api/health', methods=['GET'])
+
+@app.route("/api/health", methods=["GET"])
 def health_check():
-    """Health check endpoint"""
-    return jsonify({
-        'status': 'healthy',
-        'timestamp': datetime.now().isoformat(),
-        'services': {
-            'mediapipe': True,
-            'pytorch': True,
-            'opencv': True,
-            'database': os.path.exists(DATABASE)
-        }
-    })
+    return jsonify({"status": "healthy", "timestamp": datetime.now().isoformat(),
+                    "model_loaded": MODEL is not None, "database": os.path.exists(DATABASE)})
 
-if __name__ == '__main__':
-    # Initialize database
-    init_database()
-    
-    # Start the Flask application
-    print("Starting Sign Language Detection Server...")
-    print(f"Model device: {device}")
-    print(f"Model parameters: {sum(p.numel() for p in model.parameters())}")
-    
-    # Debug mode exposes an interactive debugger: opt in with FLASK_DEBUG=1, and listen on localhost unless HOST says otherwise.
-    app.run(host=os.environ.get('HOST', '127.0.0.1'), port=int(os.environ.get('PORT', 5000)),
-            debug=os.environ.get('FLASK_DEBUG', '0') == '1')
+
+init_database()
+
+if __name__ == "__main__":
+    # Debug mode exposes an interactive debugger: opt in with FLASK_DEBUG=1; listens on localhost unless HOST says otherwise.
+    app.run(host=os.environ.get("HOST", "127.0.0.1"), port=int(os.environ.get("PORT", 5000)),
+            debug=os.environ.get("FLASK_DEBUG", "0") == "1")
