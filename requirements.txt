@@ -1,7 +1,6 @@
 # Web
-Flask>=3.0
-Flask-CORS>=4.0
-gunicorn>=21.2; sys_platform != "win32"
+FastAPI>=0.115
+uvicorn>=0.30
 
 # Computer vision
 opencv-python>=4.8

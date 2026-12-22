@@ -8,6 +8,7 @@ import tempfile
 import numpy as np
 import pytest
 import torch
+from fastapi.testclient import TestClient
 from PIL import Image
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -32,7 +33,7 @@ def data_url(size=(32, 32), fmt="JPEG"):
 
 @pytest.fixture()
 def client():
-    return server.app.test_client()
+    return TestClient(server.app)
 
 
 # ---- features -------------------------------------------------------------------------------------------------
@@ -84,21 +85,21 @@ def test_verified_model_loads(tmp_path):
 
 # ---- API ------------------------------------------------------------------------------------------------------
 def test_health_and_model_info_say_no_model(client):
-    assert client.get("/api/health").get_json()["model_loaded"] is False
-    info = client.get("/api/model_info").get_json()
+    assert client.get("/api/health").json()["model_loaded"] is False
+    info = client.get("/api/model_info").json()
     assert info["model_loaded"] is False and info["reason"]
 
 
 def test_no_hand_detected(client, monkeypatch):
     monkeypatch.setattr(server, "extract_landmarks", lambda bgr: None)
-    r = client.post("/api/detect", json={"image": data_url()}).get_json()
+    r = client.post("/api/detect", json={"image": data_url()}).json()
     assert r["landmarks_detected"] is False and r["prediction"] is None
 
 
 def test_hand_without_model_gives_no_letter(client, monkeypatch):
     monkeypatch.setattr(server, "extract_landmarks", lambda bgr: hand())
     monkeypatch.setattr(server, "MODEL", None)
-    r = client.post("/api/detect", json={"image": data_url()}).get_json()
+    r = client.post("/api/detect", json={"image": data_url()}).json()
     assert r["landmarks_detected"] is True and r["prediction"] is None and r["model_loaded"] is False
 
 
@@ -106,15 +107,24 @@ def test_hand_with_model_returns_letter_and_top3(client, monkeypatch):
     torch.manual_seed(0)
     monkeypatch.setattr(server, "extract_landmarks", lambda bgr: hand())
     monkeypatch.setattr(server, "MODEL", ASLNet().eval())
-    r = client.post("/api/detect", json={"image": data_url()}).get_json()
+    r = client.post("/api/detect", json={"image": data_url()}).json()
     assert r["prediction"] in ALPHABET and 0 < r["confidence"] <= 1 and len(r["top3"]) == 3
     assert r["top3"][0]["letter"] == r["prediction"]
 
 
-@pytest.mark.parametrize("body", [None, {}, {"image": 5}, {"image": "not base64 !!"}, {"image": "data:image/jpeg;base64,AAAA"}])
-def test_bad_images_are_rejected_cleanly(client, body):
-    r = client.post("/api/detect", json=body) if body is not None else client.post("/api/detect", data="x")
-    assert r.status_code == 400
+@pytest.mark.parametrize("body", [{}, {"image": 5}, {"image": None}])
+def test_wrong_request_shape_is_422(client, body):
+    assert client.post("/api/detect", json=body).status_code == 422
+
+
+def test_non_json_body_is_422(client):
+    assert client.post("/api/detect", content="x").status_code == 422
+
+
+@pytest.mark.parametrize("image", ["not base64 !!", "data:image/jpeg;base64,AAAA", ""])
+def test_undecodable_images_are_400(client, image):
+    r = client.post("/api/detect", json={"image": image})
+    assert r.status_code == 400 and r.json()["detail"] == "could not decode image"
 
 
 def test_oversized_image_is_rejected(client, monkeypatch):
@@ -123,16 +133,25 @@ def test_oversized_image_is_rejected(client, monkeypatch):
 
 
 def test_chat_round_trip_and_validation(client):
-    assert client.post("/api/save_chat", json={"text": "  "}).status_code == 400
-    assert client.post("/api/save_chat", json={"text": "hi", "confidence": "x"}).status_code == 400
+    assert client.post("/api/save_chat", json={"text": "  "}).status_code == 422
+    assert client.post("/api/save_chat", json={"text": ""}).status_code == 422
+    assert client.post("/api/save_chat", json={"text": "x" * 2001}).status_code == 422
+    assert client.post("/api/save_chat", json={"text": "hi", "confidence": "x"}).status_code == 422
     assert client.post("/api/save_chat", json={"text": "HELLO", "confidence": 0.9, "session_id": "s1"}).status_code == 200
-    h = client.get("/api/get_chat_history?session_id=s1").get_json()["history"]
+    h = client.get("/api/get_chat_history?session_id=s1").json()["history"]
     assert h[0]["text"] == "HELLO" and h[0]["confidence"] == 0.9
-    assert client.get("/api/get_chat_history?session_id=other").get_json()["history"] == []
+    assert client.get("/api/get_chat_history?session_id=other").json()["history"] == []
 
 
 def test_cors_allows_localhost_only(client):
     ok = client.options("/api/detect", headers={"Origin": "http://localhost:5000", "Access-Control-Request-Method": "POST"})
-    assert ok.headers.get("Access-Control-Allow-Origin") == "http://localhost:5000"
+    assert ok.headers.get("access-control-allow-origin") == "http://localhost:5000"
     bad = client.options("/api/detect", headers={"Origin": "https://evil.example", "Access-Control-Request-Method": "POST"})
-    assert "Access-Control-Allow-Origin" not in bad.headers
+    assert "access-control-allow-origin" not in bad.headers
+    sneaky = client.options("/api/detect", headers={"Origin": "http://localhost.evil.example", "Access-Control-Request-Method": "POST"})
+    assert "access-control-allow-origin" not in sneaky.headers
+
+
+def test_index_page_is_served(client):
+    r = client.get("/")
+    assert r.status_code == 200 and "/api/detect" in r.text

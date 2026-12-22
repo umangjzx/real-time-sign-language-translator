@@ -14,9 +14,12 @@ import cv2
 import mediapipe as mp
 import numpy as np
 import torch
-from flask import Flask, jsonify, request, send_from_directory
-from flask_cors import CORS
+import uvicorn
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
 from PIL import Image
+from pydantic import BaseModel, Field, field_validator
 
 from asl_core import ALPHABET, HERE, load_verified_model, normalize_landmarks
 
@@ -24,9 +27,31 @@ MAX_IMAGE_BYTES = 2_000_000
 DATABASE = os.environ.get("ASL_DB", os.path.join(HERE, "sign_language.db"))
 DB_LOCK = Lock()
 
-app = Flask(__name__)
+app = FastAPI(title="Sign Language Translator")
 # Only pages served from this machine may call the API (the UI is served by this app itself).
-CORS(app, origins=[r"http://localhost(:\d+)?", r"http://127\.0\.0\.1(:\d+)?"])
+app.add_middleware(
+    CORSMiddleware,
+    allow_origin_regex=r"^http://(localhost|127\.0\.0\.1)(:\d+)?$",
+    allow_methods=["GET", "POST"],
+    allow_headers=["Content-Type"],
+)
+
+
+class DetectRequest(BaseModel):
+    image: str  # data URL or bare base64 of a JPEG/PNG frame
+
+
+class ChatMessage(BaseModel):
+    text: str = Field(min_length=1, max_length=2000)
+    confidence: float = 0.0
+    session_id: str = Field(default="default", max_length=64)
+
+    @field_validator("text")
+    @classmethod
+    def not_blank(cls, v: str) -> str:
+        if not v.strip():
+            raise ValueError("text must not be blank")
+        return v
 
 mp_hands = mp.solutions.hands
 # Each request is one independent frame, so detect from scratch every time (the same settings the model was trained with).
@@ -73,76 +98,65 @@ def decode_image(data_url: str):
     return cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
 
 
-@app.route("/")
+@app.get("/", include_in_schema=False)
 def index():
-    return send_from_directory(HERE, "index.html")
+    return FileResponse(os.path.join(HERE, "index.html"))
 
 
-@app.route("/api/detect", methods=["POST"])
-def detect_sign():
-    data = request.get_json(silent=True) or {}
-    if not isinstance(data.get("image"), str):
-        return jsonify({"error": "send JSON like {\"image\": \"data:image/jpeg;base64,...\"}"}), 400
+# Plain `def` endpoints run in FastAPI's thread pool, which is what we want for CPU-bound MediaPipe and torch work.
+@app.post("/api/detect")
+def detect_sign(req: DetectRequest):
     try:
-        bgr = decode_image(data["image"])
+        bgr = decode_image(req.image)
     except Exception:
-        return jsonify({"error": "could not decode image"}), 400
+        raise HTTPException(status_code=400, detail="could not decode image")
 
     points = extract_landmarks(bgr)
     if points is None:
-        return jsonify({"success": True, "landmarks_detected": False, "prediction": None, "confidence": 0.0,
-                        "model_loaded": MODEL is not None, "message": "No hand detected"})
+        return {"success": True, "landmarks_detected": False, "prediction": None, "confidence": 0.0,
+                "model_loaded": MODEL is not None, "message": "No hand detected"}
     if MODEL is None:
-        return jsonify({"success": True, "landmarks_detected": True, "prediction": None, "confidence": 0.0,
-                        "model_loaded": False, "message": f"Hand found, but no trained model is loaded: {MODEL_INFO}"})
+        return {"success": True, "landmarks_detected": True, "prediction": None, "confidence": 0.0,
+                "model_loaded": False, "message": f"Hand found, but no trained model is loaded: {MODEL_INFO}"}
     letter, conf, top3 = predict_letter(points)
-    return jsonify({"success": True, "landmarks_detected": True, "prediction": letter, "confidence": conf,
-                    "top3": top3, "model_loaded": True})
+    return {"success": True, "landmarks_detected": True, "prediction": letter, "confidence": conf,
+            "top3": top3, "model_loaded": True}
 
 
-@app.route("/api/save_chat", methods=["POST"])
-def save_chat():
-    data = request.get_json(silent=True) or {}
-    text = str(data.get("text", ""))[:2000]
-    if not text.strip():
-        return jsonify({"error": "text is required"}), 400
-    try:
-        conf = float(data.get("confidence", 0.0))
-    except (TypeError, ValueError):
-        return jsonify({"error": "confidence must be a number"}), 400
+@app.post("/api/save_chat")
+def save_chat(msg: ChatMessage):
     with DB_LOCK, sqlite3.connect(DATABASE) as conn:
         conn.execute("INSERT INTO chat_history (session_id, text, confidence) VALUES (?, ?, ?)",
-                     (str(data.get("session_id", "default"))[:64], text, conf))
-    return jsonify({"success": True})
+                     (msg.session_id, msg.text, msg.confidence))
+    return {"success": True}
 
 
-@app.route("/api/get_chat_history", methods=["GET"])
-def get_chat_history():
+@app.get("/api/get_chat_history")
+def get_chat_history(session_id: str = "default"):
     with DB_LOCK, sqlite3.connect(DATABASE) as conn:
         rows = conn.execute(
             "SELECT text, confidence, timestamp FROM chat_history WHERE session_id = ? "
-            "ORDER BY id DESC LIMIT 50", (request.args.get("session_id", "default"),)).fetchall()
-    return jsonify({"success": True, "history": [{"text": t, "confidence": c, "timestamp": ts} for t, c, ts in rows]})
+            "ORDER BY id DESC LIMIT 50", (session_id,)).fetchall()
+    return {"success": True, "history": [{"text": t, "confidence": c, "timestamp": ts} for t, c, ts in rows]}
 
 
-@app.route("/api/model_info", methods=["GET"])
+@app.get("/api/model_info")
 def model_info():
     if MODEL is None:
-        return jsonify({"success": True, "model_loaded": False, "reason": MODEL_INFO})
-    return jsonify({"success": True, "model_loaded": True, "classes": len(ALPHABET),
-                    "parameters": sum(p.numel() for p in MODEL.parameters()),
-                    "held_out": MODEL_INFO.get("held_out"), "note": MODEL_INFO.get("note")})
+        return {"success": True, "model_loaded": False, "reason": MODEL_INFO}
+    return {"success": True, "model_loaded": True, "classes": len(ALPHABET),
+            "parameters": sum(p.numel() for p in MODEL.parameters()),
+            "held_out": MODEL_INFO.get("held_out"), "note": MODEL_INFO.get("note")}
 
 
-@app.route("/api/health", methods=["GET"])
+@app.get("/api/health")
 def health_check():
-    return jsonify({"status": "healthy", "timestamp": datetime.now().isoformat(),
-                    "model_loaded": MODEL is not None, "database": os.path.exists(DATABASE)})
+    return {"status": "healthy", "timestamp": datetime.now().isoformat(),
+            "model_loaded": MODEL is not None, "database": os.path.exists(DATABASE)}
 
 
 init_database()
 
 if __name__ == "__main__":
-    # Debug mode exposes an interactive debugger: opt in with FLASK_DEBUG=1; listens on localhost unless HOST says otherwise.
-    app.run(host=os.environ.get("HOST", "127.0.0.1"), port=int(os.environ.get("PORT", 5000)),
-            debug=os.environ.get("FLASK_DEBUG", "0") == "1")
+    # Listens on localhost unless HOST says otherwise. `uvicorn app:app` works too.
+    uvicorn.run(app, host=os.environ.get("HOST", "127.0.0.1"), port=int(os.environ.get("PORT", 5000)))
