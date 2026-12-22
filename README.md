@@ -22,6 +22,45 @@ again until the hand leaves or the letter changes.
 Otherwise it still finds the hand but reports `model_loaded: false` and the page says "No trained model loaded".
 It never returns letters from an untrained network.
 
+## Architecture
+
+```mermaid
+flowchart LR
+    subgraph browser["Browser (index.html)"]
+        Cam["Webcam via getUserMedia"]
+        UI["Letter buffer, message editor<br/>speechSynthesis"]
+    end
+    subgraph server["FastAPI app (app.py)"]
+        Detect["POST /api/detect"]
+        Chat["POST /api/save_chat<br/>GET /api/get_chat_history"]
+        Info["GET /api/model_info<br/>GET /api/health"]
+        MP["MediaPipe Hands<br/>21 landmarks"]
+        Core["asl_core.py<br/>normalize_landmarks, ASLNet"]
+    end
+    Weights[("asl_model.pth + asl_model.json")]
+    DB[("SQLite sign_language.db<br/>chat_history")]
+    HF["Hugging Face dataset<br/>fetch_dataset.py"]
+    Train["train_model.py"]
+
+    Cam --> UI
+    UI -->|"JPEG frame"| Detect
+    Detect --> MP
+    MP --> Core
+    Core -->|"letter, confidence, top 3"| Detect
+    Detect -->|"JSON"| UI
+    Core -->|"loads if checksum matches"| Weights
+    UI -->|"save message"| Chat
+    Chat --> DB
+    UI --> Info
+    HF -->|"asl_dataset"| Train
+    Train -->|"writes"| Weights
+```
+
+* **Web UI**: `index.html` (camera capture, calls `/api/detect` and `/api/save_chat`, text-to-speech)
+* **API and hand detection**: `app.py` (endpoints, MediaPipe, SQLite chat history)
+* **Model and features**: `asl_core.py` (`normalize_landmarks`, `ASLNet`, checksum-verified `load_verified_model`)
+* **Training pipeline**: `fetch_dataset.py` (downloads the dataset) and `train_model.py` (writes the model files)
+
 ## Run it
 
 ```bash
