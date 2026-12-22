@@ -1,0 +1,2 @@
+pytest
+pyarrow>=15,<20  # only for fetch_dataset.py; newer pyarrow needs numpy 2, which the mediapipe pin forbids

@@ -1,436 +1,170 @@
-import torch
-import torch.nn as nn
-import torch.optim as optim
-from torch.utils.data import Dataset, DataLoader
-import numpy as np
+"""Train the letter classifier from a folder of labelled hand images and report honest held-out results.
+
+    python train_model.py path/to/asl_dataset        # one sub-folder per letter: A/, B/, ... Z/
+
+Landmarks are extracted once with MediaPipe and cached next to the dataset. Images where no hand is found are
+dropped and counted. The held-out numbers come from images the model never trained on, but a random split cannot
+rule out near-duplicate photos of the same person across splits, so treat them as an upper bound for new users.
+"""
+import json
+import os
+import sys
+import time
+
 import cv2
 import mediapipe as mp
-import os
-import json
-from PIL import Image
-import matplotlib.pyplot as plt
-from sklearn.model_selection import train_test_split
-from sklearn.metrics import accuracy_score, classification_report, confusion_matrix
-import seaborn as sns
-from tqdm import tqdm
-import logging
+import numpy as np
+import torch
+import torch.nn as nn
 
-# Set up logging
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger(__name__)
+from asl_core import ALPHABET, HERE, MODEL_PATH, META_PATH, ASLNet, N_FEATURES, normalize_landmarks, sha256
 
-# MediaPipe setup
-mp_hands = mp.solutions.hands
-hands = mp_hands.Hands(
-    static_image_mode=True,
-    max_num_hands=1,
-    min_detection_confidence=0.7
-)
+SEED = 0
+EPOCHS = 60
+HIDDEN = 128
 
-class ASLModel(nn.Module):
-    def __init__(self, input_size=63, hidden_size=128, num_classes=26, num_layers=2):
-        super(ASLModel, self).__init__()
-        self.hidden_size = hidden_size
-        self.num_layers = num_layers
-        
-        # LSTM layers
-        self.lstm = nn.LSTM(input_size, hidden_size, num_layers, batch_first=True, dropout=0.3)
-        
-        # Fully connected layers
-        self.fc1 = nn.Linear(hidden_size, 64)
-        self.dropout1 = nn.Dropout(0.5)
-        self.fc2 = nn.Linear(64, 32)
-        self.dropout2 = nn.Dropout(0.3)
-        self.fc3 = nn.Linear(32, num_classes)
-        
-        self.relu = nn.ReLU()
-        self.softmax = nn.Softmax(dim=1)
-        
-    def forward(self, x):
-        # Initialize hidden state
-        h0 = torch.zeros(self.num_layers, x.size(0), self.hidden_size).to(x.device)
-        c0 = torch.zeros(self.num_layers, x.size(0), self.hidden_size).to(x.device)
-        
-        # LSTM forward pass
-        out, _ = self.lstm(x, (h0, c0))
-        
-        # Take the last output
-        out = out[:, -1, :]
-        
-        # Fully connected layers
-        out = self.fc1(out)
-        out = self.relu(out)
-        out = self.dropout1(out)
-        
-        out = self.fc2(out)
-        out = self.relu(out)
-        out = self.dropout2(out)
-        
-        out = self.fc3(out)
-        
-        return out
 
-class ASLDataset(Dataset):
-    def __init__(self, data_dir, transform=None):
-        self.data_dir = data_dir
-        self.transform = transform
-        self.samples = []
-        self.labels = []
-        self.label_to_idx = {}
-        
-        # Create label mapping
-        alphabet = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M',
-                   'N', 'O', 'P', 'Q', 'R', 'S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z']
-        
-        for idx, letter in enumerate(alphabet):
-            self.label_to_idx[letter] = idx
-            
-        self._load_data()
-        
-    def _load_data(self):
-        """Load image data and extract landmarks"""
-        logger.info("Loading dataset...")
-        
-        for letter in os.listdir(self.data_dir):
-            letter_path = os.path.join(self.data_dir, letter)
-            if not os.path.isdir(letter_path):
+def extract(dataset_dir: str):
+    cache = os.path.join(dataset_dir, "landmarks_cache.npz")
+    if os.path.exists(cache):
+        z = np.load(cache)
+        return z["raw"], z["y"], int(z["total"])
+    hands = mp.solutions.hands.Hands(static_image_mode=True, max_num_hands=1, min_detection_confidence=0.5)
+    raw, y, total = [], [], 0
+    for idx, letter in enumerate(ALPHABET):
+        folder = os.path.join(dataset_dir, letter)
+        if not os.path.isdir(folder):
+            continue
+        for name in sorted(os.listdir(folder)):
+            if not name.lower().endswith((".png", ".jpg", ".jpeg")):
                 continue
-                
-            if letter not in self.label_to_idx:
+            total += 1
+            img = cv2.imread(os.path.join(folder, name))
+            if img is None:
                 continue
-                
-            logger.info(f"Processing letter: {letter}")
-            
-            for image_file in tqdm(os.listdir(letter_path)):
-                if not image_file.lower().endswith(('.png', '.jpg', '.jpeg')):
-                    continue
-                    
-                image_path = os.path.join(letter_path, image_file)
-                landmarks = self._extract_landmarks(image_path)
-                
-                if landmarks is not None:
-                    self.samples.append(landmarks)
-                    self.labels.append(self.label_to_idx[letter])
-        
-        logger.info(f"Loaded {len(self.samples)} samples")
-        
-    def _extract_landmarks(self, image_path):
-        """Extract hand landmarks from image"""
-        try:
-            image = cv2.imread(image_path)
-            if image is None:
-                return None
-                
-            rgb_image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
-            results = hands.process(rgb_image)
-            
-            if results.multi_hand_landmarks:
-                landmarks = []
-                for lm in results.multi_hand_landmarks[0].landmark:
-                    landmarks.extend([lm.x, lm.y, lm.z])
-                
-                # Ensure we have exactly 63 features
-                if len(landmarks) == 63:
-                    return np.array(landmarks, dtype=np.float32)
-                    
-        except Exception as e:
-            logger.warning(f"Error processing {image_path}: {e}")
-            
-        return None
-    
-    def __len__(self):
-        return len(self.samples)
-    
-    def __getitem__(self, idx):
-        landmarks = torch.FloatTensor(self.samples[idx]).unsqueeze(0)  # Add sequence dimension
-        label = torch.LongTensor([self.labels[idx]])
-        return landmarks, label
+            res = hands.process(cv2.cvtColor(img, cv2.COLOR_BGR2RGB))
+            if res.multi_hand_landmarks:
+                pts = [[l.x, l.y, l.z] for l in res.multi_hand_landmarks[0].landmark]
+                raw.append(np.array(pts, dtype=np.float32).reshape(-1))
+                y.append(idx)
+        print(f"  {letter}: {sum(1 for v in y if v == idx)} with a hand", flush=True)
+    raw, y = np.stack(raw), np.array(y, dtype=np.int64)
+    np.savez(cache, raw=raw, y=y, total=total)
+    return raw, y, total
 
-def train_model(model, train_loader, val_loader, num_epochs=100, learning_rate=0.001):
-    """Train the ASL model"""
-    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-    model = model.to(device)
-    
-    criterion = nn.CrossEntropyLoss()
-    optimizer = optim.Adam(model.parameters(), lr=learning_rate, weight_decay=1e-4)
-    scheduler = optim.lr_scheduler.ReduceLROnPlateau(optimizer, 'min', patience=10, factor=0.5)
-    
-    train_losses = []
-    val_losses = []
-    train_accuracies = []
-    val_accuracies = []
-    
-    best_val_accuracy = 0.0
-    
-    logger.info("Starting training...")
-    
-    for epoch in range(num_epochs):
-        # Training phase
-        model.train()
-        train_loss = 0.0
-        train_correct = 0
-        train_total = 0
-        
-        for batch_idx, (data, target) in enumerate(tqdm(train_loader, desc=f'Epoch {epoch+1}/{num_epochs}')):
-            data, target = data.to(device), target.to(device).squeeze()
-            
-            optimizer.zero_grad()
-            output = model(data)
-            loss = criterion(output, target)
-            loss.backward()
-            optimizer.step()
-            
-            train_loss += loss.item()
-            _, predicted = torch.max(output.data, 1)
-            train_total += target.size(0)
-            train_correct += (predicted == target).sum().item()
-        
-        # Validation phase
-        model.eval()
-        val_loss = 0.0
-        val_correct = 0
-        val_total = 0
-        
+
+def stratified_split(y, rng, fracs=(0.7, 0.15, 0.15)):
+    tr, va, te = [], [], []
+    for c in np.unique(y):
+        idx = rng.permutation(np.where(y == c)[0])
+        a, b = int(len(idx) * fracs[0]), int(len(idx) * (fracs[0] + fracs[1]))
+        tr += idx[:a].tolist(); va += idx[a:b].tolist(); te += idx[b:].tolist()
+    return np.array(tr), np.array(va), np.array(te)
+
+
+def drop_near_duplicates(X, y, tol=0.02):
+    """Keep one of any same-letter pair of poses closer than tol (normalised units): web-scraped sets repeat frames."""
+    keep = np.ones(len(X), bool)
+    for c in np.unique(y):
+        ids = np.where(y == c)[0]
+        for a in range(len(ids)):
+            if not keep[ids[a]]:
+                continue
+            d = np.linalg.norm(X[ids[a + 1:]] - X[ids[a]], axis=1)
+            keep[ids[a + 1:][d < tol]] = False
+    return keep
+
+
+def mirror(Xn):
+    """Flip x so the model sees left and right hands (and mirrored webcams) alike."""
+    m = Xn.reshape(-1, 21, 3).copy()
+    m[:, :, 0] *= -1
+    return m.reshape(-1, N_FEATURES)
+
+
+def fit(Xtr, ytr, Xva, yva):
+    torch.manual_seed(SEED)
+    net = ASLNet(hidden=HIDDEN)
+    opt = torch.optim.AdamW(net.parameters(), lr=2e-3, weight_decay=1e-3)
+    lossf = nn.CrossEntropyLoss()
+    Xa, ya = np.concatenate([Xtr, mirror(Xtr)]), np.concatenate([ytr, ytr])
+    Xt, yt = torch.tensor(Xa), torch.tensor(ya)
+    best, state = 1e9, None
+    for _ in range(EPOCHS):
+        net.train()
+        perm = torch.randperm(len(Xt))
+        for i in range(0, len(Xt), 128):
+            b = perm[i:i + 128]
+            noisy = Xt[b] + 0.01 * torch.randn_like(Xt[b])
+            opt.zero_grad(); lossf(net(noisy), yt[b]).backward(); opt.step()
+        net.eval()
         with torch.no_grad():
-            for data, target in val_loader:
-                data, target = data.to(device), target.to(device).squeeze()
-                output = model(data)
-                loss = criterion(output, target)
-                
-                val_loss += loss.item()
-                _, predicted = torch.max(output.data, 1)
-                val_total += target.size(0)
-                val_correct += (predicted == target).sum().item()
-        
-        # Calculate metrics
-        train_accuracy = 100. * train_correct / train_total
-        val_accuracy = 100. * val_correct / val_total
-        avg_train_loss = train_loss / len(train_loader)
-        avg_val_loss = val_loss / len(val_loader)
-        
-        train_losses.append(avg_train_loss)
-        val_losses.append(avg_val_loss)
-        train_accuracies.append(train_accuracy)
-        val_accuracies.append(val_accuracy)
-        
-        scheduler.step(avg_val_loss)
-        
-        logger.info(f'Epoch {epoch+1}/{num_epochs}:')
-        logger.info(f'Train Loss: {avg_train_loss:.4f}, Train Acc: {train_accuracy:.2f}%')
-        logger.info(f'Val Loss: {avg_val_loss:.4f}, Val Acc: {val_accuracy:.2f}%')
-        
-        # Save best model
-        if val_accuracy > best_val_accuracy:
-            best_val_accuracy = val_accuracy
-            torch.save(model.state_dict(), 'asl_model.pth')
-            logger.info(f'New best model saved with validation accuracy: {val_accuracy:.2f}%')
-    
-    return train_losses, val_losses, train_accuracies, val_accuracies
+            vl = lossf(net(torch.tensor(Xva)), torch.tensor(yva)).item()
+        if vl < best:
+            best, state = vl, {k: v.clone() for k, v in net.state_dict().items()}
+    net.load_state_dict(state)
+    net.eval()
+    return net
 
-def evaluate_model(model, test_loader, device):
-    """Evaluate the trained model"""
-    model.eval()
-    all_predictions = []
-    all_targets = []
-    
+
+def main(dataset_dir):
+    t0 = time.time()
+    np.random.seed(SEED)
+    raw, y, total = extract(dataset_dir)
+    X = np.stack([normalize_landmarks(r) for r in raw]).astype(np.float32)
+    print(f"images {total}, hand found in {len(y)} ({len(y) / total:.1%})")
+
+    keep = drop_near_duplicates(X, y)
+    print(f"near-duplicate poses removed: {int((~keep).sum())}")
+    X, y = X[keep], y[keep].astype(np.int64)
+
+    rng = np.random.default_rng(SEED)
+    tr, va, te = stratified_split(y, rng)
+    net = fit(X[tr], y[tr], X[va], y[va])
     with torch.no_grad():
-        for data, target in test_loader:
-            data, target = data.to(device), target.to(device).squeeze()
-            output = model(data)
-            _, predicted = torch.max(output, 1)
-            
-            all_predictions.extend(predicted.cpu().numpy())
-            all_targets.extend(target.cpu().numpy())
-    
-    accuracy = accuracy_score(all_targets, all_predictions)
-    
-    # Generate classification report
-    alphabet = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M',
-               'N', 'O', 'P', 'Q', 'R', 'S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z']
-    
-    report = classification_report(all_targets, all_predictions, target_names=alphabet)
-    
-    # Create confusion matrix
-    cm = confusion_matrix(all_targets, all_predictions)
-    
-    return accuracy, report, cm, all_predictions, all_targets
+        logits = net(torch.tensor(X[te]))
+        probs = torch.softmax(logits, 1).numpy()
+    pred = probs.argmax(1)
+    acc = float((pred == y[te]).mean())
 
-def plot_training_history(train_losses, val_losses, train_accuracies, val_accuracies):
-    """Plot training history"""
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(15, 5))
-    
-    # Plot losses
-    ax1.plot(train_losses, label='Training Loss')
-    ax1.plot(val_losses, label='Validation Loss')
-    ax1.set_title('Model Loss')
-    ax1.set_xlabel('Epoch')
-    ax1.set_ylabel('Loss')
-    ax1.legend()
-    ax1.grid(True)
-    
-    # Plot accuracies
-    ax2.plot(train_accuracies, label='Training Accuracy')
-    ax2.plot(val_accuracies, label='Validation Accuracy')
-    ax2.set_title('Model Accuracy')
-    ax2.set_xlabel('Epoch')
-    ax2.set_ylabel('Accuracy (%)')
-    ax2.legend()
-    ax2.grid(True)
-    
-    plt.tight_layout()
-    plt.savefig('training_history.png', dpi=300, bbox_inches='tight')
-    plt.show()
-
-def plot_confusion_matrix(cm, class_names):
-    """Plot confusion matrix"""
-    plt.figure(figsize=(12, 10))
-    sns.heatmap(cm, annot=True, fmt='d', cmap='Blues', 
-                xticklabels=class_names, yticklabels=class_names)
-    plt.title('Confusion Matrix')
-    plt.xlabel('Predicted Label')
-    plt.ylabel('True Label')
-    plt.tight_layout()
-    plt.savefig('confusion_matrix.png', dpi=300, bbox_inches='tight')
-    plt.show()
-
-def create_synthetic_data():
-    """Create synthetic training data for demonstration"""
-    logger.info("Creating synthetic training data...")
-    
-    # Create directories
-    os.makedirs('synthetic_data', exist_ok=True)
-    
-    alphabet = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M',
-               'N', 'O', 'P', 'Q', 'R', 'S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z']
-    
-    samples_per_class = 100
-    features = []
-    labels = []
-    
-    for i, letter in enumerate(alphabet):
-        for _ in range(samples_per_class):
-            # Generate synthetic hand landmarks (63 features)
-            # Add some class-specific patterns
-            base_pattern = np.random.normal(0.5, 0.1, 63)
-            class_variation = np.random.normal(i * 0.02, 0.05, 63)
-            landmarks = base_pattern + class_variation
-            landmarks = np.clip(landmarks, 0, 1)  # Ensure values are in [0, 1]
-            
-            features.append(landmarks)
-            labels.append(i)
-    
-    return np.array(features), np.array(labels)
-
-def main():
-    """Main training function"""
-    # Configuration
-    batch_size = 32
-    num_epochs = 50
-    learning_rate = 0.001
-    
-    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-    logger.info(f"Using device: {device}")
-    
-    # Check if real dataset exists, otherwise create synthetic data
-    data_dir = 'asl_dataset'
-    if not os.path.exists(data_dir):
-        logger.info("Real dataset not found, creating synthetic data...")
-        features, labels = create_synthetic_data()
-        
-        # Split the data
-        X_train, X_temp, y_train, y_temp = train_test_split(
-            features, labels, test_size=0.3, random_state=42, stratify=labels
-        )
-        X_val, X_test, y_val, y_test = train_test_split(
-            X_temp, y_temp, test_size=0.5, random_state=42, stratify=y_temp
-        )
-        
-        # Create custom datasets
-        class SyntheticDataset(Dataset):
-            def __init__(self, features, labels):
-                self.features = torch.FloatTensor(features).unsqueeze(1)  # Add sequence dimension
-                self.labels = torch.LongTensor(labels)
-            
-            def __len__(self):
-                return len(self.features)
-            
-            def __getitem__(self, idx):
-                return self.features[idx], self.labels[idx]
-        
-        train_dataset = SyntheticDataset(X_train, y_train)
-        val_dataset = SyntheticDataset(X_val, y_val)
-        test_dataset = SyntheticDataset(X_test, y_test)
-        
-    else:
-        # Load real dataset
-        logger.info("Loading real dataset...")
-        full_dataset = ASLDataset(data_dir)
-        
-        # Split dataset
-        train_size = int(0.7 * len(full_dataset))
-        val_size = int(0.15 * len(full_dataset))
-        test_size = len(full_dataset) - train_size - val_size
-        
-        train_dataset, val_dataset, test_dataset = torch.utils.data.random_split(
-            full_dataset, [train_size, val_size, test_size]
-        )
-    
-    # Create data loaders
-    train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True)
-    val_loader = DataLoader(val_dataset, batch_size=batch_size, shuffle=False)
-    test_loader = DataLoader(test_dataset, batch_size=batch_size, shuffle=False)
-    
-    logger.info(f"Train samples: {len(train_dataset)}")
-    logger.info(f"Validation samples: {len(val_dataset)}")
-    logger.info(f"Test samples: {len(test_dataset)}")
-    
-    # Initialize model
-    model = ASLModel()
-    total_params = sum(p.numel() for p in model.parameters())
-    logger.info(f"Model parameters: {total_params}")
-    
-    # Train model
-    train_losses, val_losses, train_accuracies, val_accuracies = train_model(
-        model, train_loader, val_loader, num_epochs, learning_rate
-    )
-    
-    # Plot training history
-    plot_training_history(train_losses, val_losses, train_accuracies, val_accuracies)
-    
-    # Load best model for evaluation
-    model.load_state_dict(torch.load('asl_model.pth'))
-    model = model.to(device)
-    
-    # Evaluate on test set
-    test_accuracy, classification_rep, confusion_mat, predictions, targets = evaluate_model(
-        model, test_loader, device
-    )
-    
-    logger.info(f"Test Accuracy: {test_accuracy:.4f}")
-    logger.info("Classification Report:")
-    logger.info(classification_rep)
-    
-    # Plot confusion matrix
-    alphabet = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M',
-               'N', 'O', 'P', 'Q', 'R', 'S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z']
-    plot_confusion_matrix(confusion_mat, alphabet)
-    
-    # Save training results
-    results = {
-        'test_accuracy': test_accuracy,
-        'train_losses': train_losses,
-        'val_losses': val_losses,
-        'train_accuracies': train_accuracies,
-        'val_accuracies': val_accuracies,
-        'model_parameters': total_params
+    from sklearn.linear_model import LogisticRegression
+    from sklearn.neighbors import KNeighborsClassifier
+    lr = LogisticRegression(max_iter=2000).fit(X[tr], y[tr])
+    knn = KNeighborsClassifier(5).fit(X[tr], y[tr])
+    # Confidence gate: how accurate is the model when it is at least this sure?
+    conf = probs.max(1)
+    gate = {}
+    for t in (0.5, 0.7, 0.9):
+        m = conf >= t
+        gate[str(t)] = {"answered": round(float(m.mean()), 3), "accuracy_when_answered": round(float((pred[m] == y[te][m]).mean()), 3) if m.any() else None}
+    per_class = {ALPHABET[c]: round(float((pred[y[te] == c] == c).mean()), 3) for c in np.unique(y[te])}
+    confused = {}
+    for t, p in zip(y[te], pred):
+        if t != p:
+            k = f"{ALPHABET[t]}->{ALPHABET[p]}"
+            confused[k] = confused.get(k, 0) + 1
+    report = {
+        "test_images": int(len(te)),
+        "chance": round(1 / len(np.unique(y)), 3),
+        "knn_k5_accuracy": round(float(knn.score(X[te], y[te])), 3),
+        "logistic_accuracy": round(float(lr.score(X[te], y[te])), 3),
+        "mlp_accuracy": round(acc, 3),
+        "confidence_gate": gate,
+        "worst_letters": dict(sorted(per_class.items(), key=lambda kv: kv[1])[:5]),
+        "top_confusions": dict(sorted(confused.items(), key=lambda kv: -kv[1])[:6]),
     }
-    
-    with open('training_results.json', 'w') as f:
-        json.dump(results, f, indent=2)
-    
-    logger.info("Training completed successfully!")
-    logger.info("Model saved as 'asl_model.pth'")
-    logger.info("Training results saved as 'training_results.json'")
+    print(json.dumps(report, indent=2))
+
+    torch.save(net.state_dict(), MODEL_PATH)
+    meta = {"sha256": sha256(MODEL_PATH), "hidden": HIDDEN, "alphabet": ALPHABET,
+            "images_total": total, "hand_found": int(len(keep)), "trained_on": int(len(tr)),
+            "held_out": report, "note": "random split of one image dataset; optimistic for unseen people and cameras"}
+    with open(META_PATH, "w", encoding="utf-8") as f:
+        json.dump(meta, f, indent=2)
+    print(f"saved {MODEL_PATH} in {time.time() - t0:.0f}s")
+
 
 if __name__ == "__main__":
-    main()
+    if len(sys.argv) != 2:
+        sys.exit(__doc__)
+    main(sys.argv[1])
